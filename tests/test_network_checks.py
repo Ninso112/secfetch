@@ -72,7 +72,7 @@ class TestOpenPorts:
         assert "unavailable" in result["value"]
 
     def test_no_open_ports_returns_ok(self):
-        """No listening ports should return ok with 'None'."""
+        """No listening ports should return ok with a 'None detected' message."""
         from secfetch.checks.network.ports import check
 
         ss_out = "Netid State Recv-Q Send-Q Local Address:Port\n"
@@ -81,7 +81,7 @@ class TestOpenPorts:
         ):
             result = check()
         assert result["status"] == "ok"
-        assert result["value"] == "None"
+        assert "None" in result["value"]
 
     def test_deduplication_ipv4_ipv6(self):
         """Same port on IPv4 and IPv6 should only be counted once."""
@@ -245,8 +245,11 @@ class TestFirewallRules:
         assert result["status"] == "ok"
         assert "ufw active" in result["value"]
 
-    def test_ufw_inactive_falls_through_to_bad_when_no_other_firewall(self):
-        """Inactive ufw with no other firewall should fall through and return bad."""
+    def test_ufw_inactive_falls_through_to_info_when_no_other_firewall(self):
+        """Inactive ufw with no other firewall binary installed: the check
+        cannot prove there is no firewall (user may be running nftables
+        directly), so it returns ``info`` rather than falsely flagging
+        ``bad``."""
         from secfetch.checks.network.firewall import check
 
         def mock_run(cmd, **kwargs):
@@ -254,9 +257,10 @@ class TestFirewallRules:
                 return self._make_result("Status: inactive\n", 0, cmd)
             return self._make_result("", -1, cmd)
 
-        with patch("secfetch.checks.network.firewall.safe_subprocess_run", side_effect=mock_run):
+        with patch("secfetch.checks.network.firewall.safe_subprocess_run", side_effect=mock_run), \
+             patch("shutil.which", return_value=None):
             result = check()
-        assert result["status"] == "bad"
+        assert result["status"] == "info"
 
     def test_ufw_inactive_falls_through_to_nftables(self):
         """Inactive ufw should fall through to nftables if it has rules."""
@@ -279,9 +283,9 @@ class TestFirewallRules:
         from secfetch.checks.network.firewall import check
 
         def mock_run(cmd, **kwargs):
-            if cmd == ["sudo", "ufw", "status"]:
+            if cmd == ["ufw", "status"]:
                 return self._make_result("", -1, cmd)  # ufw not found
-            if cmd == ["sudo", "nft", "list", "ruleset"]:
+            if cmd == ["nft", "list", "ruleset"]:
                 return self._make_result("table inet filter {\n  chain input { }\n}\n", 0, cmd)
             return self._make_result("", -1, cmd)
 
@@ -295,7 +299,7 @@ class TestFirewallRules:
         from secfetch.checks.network.firewall import check
 
         def mock_run(cmd, **kwargs):
-            if cmd == ["sudo", "iptables", "-L", "-n"]:
+            if cmd == ["iptables", "-L", "-n"]:
                 return self._make_result("ACCEPT all -- 0.0.0.0/0\nDROP all\n", 0, cmd)
             return self._make_result("", -1, cmd)
 
@@ -304,17 +308,36 @@ class TestFirewallRules:
         assert result["status"] == "ok"
         assert "iptables" in result["value"]
 
-    def test_no_firewall_gives_bad(self):
-        """No working firewall backend should return bad."""
+    def test_no_firewall_gives_info(self):
+        """When no firewall binary can be probed the check reports info, not bad."""
         from secfetch.checks.network.firewall import check
 
         with patch(
             "secfetch.checks.network.firewall.safe_subprocess_run",
             return_value=self._make_result("", -1),
-        ):
+        ), patch("shutil.which", return_value=None):
+            result = check()
+        assert result["status"] == "info"
+        assert "unreadable" in result["value"]
+
+    def test_nftables_falls_through_to_bad_when_present_but_empty(self):
+        """If nft binary is present but the ruleset is empty, we have evidence
+        of no active firewall → bad."""
+        from secfetch.checks.network.firewall import check
+
+        def mock_run(cmd, **kwargs):
+            if cmd == ["nft", "list", "ruleset"]:
+                return self._make_result("# empty ruleset\n", 0, cmd)
+            return self._make_result("", -1, cmd)
+
+        def mock_which(cmd_name):
+            return "/usr/sbin/nft" if cmd_name == "nft" else None
+
+        with patch("secfetch.checks.network.firewall.safe_subprocess_run", side_effect=mock_run), \
+             patch("shutil.which", side_effect=mock_which):
             result = check()
         assert result["status"] == "bad"
-        assert "No active firewall" in result["value"]
+        assert "no rules" in result["value"]
 
     def test_ufw_rules_count_in_value(self):
         """Rule count should appear in the result value."""

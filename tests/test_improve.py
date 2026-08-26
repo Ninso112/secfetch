@@ -1,7 +1,6 @@
 """Tests for pure utility functions in ui/improve.py."""
 
 import os
-from pathlib import Path
 from unittest.mock import patch
 
 from secfetch.ui.improve import (

@@ -1,11 +1,10 @@
 """Filesystem permission security checks."""
-import os
 import stat
-import subprocess
+import threading
 from pathlib import Path
 
 from secfetch.core.check import security_check
-from secfetch.core.error_handling import handle_check_errors
+from secfetch.core.error_handling import handle_check_errors, safe_subprocess_run
 
 _SAFE_SUID_PATHS: frozenset[str] = frozenset({
     "/usr/bin/sudo", "/bin/su", "/usr/bin/su",
@@ -17,7 +16,7 @@ _SAFE_SUID_PATHS: frozenset[str] = frozenset({
     "/usr/lib/dbus-1.0/dbus-daemon-launch-helper",
     "/usr/lib/polkit-1/polkit-agent-helper-1",
 })
-_SAFE_SUID_NAMES: frozenset[str] = frozenset(os.path.basename(p) for p in _SAFE_SUID_PATHS)
+_SAFE_SUID_NAMES: frozenset[str] = frozenset(Path(p).name for p in _SAFE_SUID_PATHS)
 
 _SKIPPED_DIRS = (
     "/proc", "/sys", "/dev", "/tmp", "/var/tmp", "/run", "/var/run",
@@ -25,8 +24,9 @@ _SKIPPED_DIRS = (
     "/var/cache", "/var/lib/apt", "/var/lib/dpkg",
 )
 
-# Shared cache for single filesystem traversal
+# Shared cache for single filesystem traversal, guarded by a lock.
 _fs_scan_cache: dict[str, list[str]] | None = None
+_fs_scan_lock = threading.Lock()
 
 
 def _build_find_cmd() -> list[str]:
@@ -35,44 +35,68 @@ def _build_find_cmd() -> list[str]:
     for i, d in enumerate(_SKIPPED_DIRS):
         if i:
             prune_expr.append("-o")
-        prune_expr.extend(["-path", f"{d}", "-o", "-path", f"{d}/*"])
+        prune_expr.extend(["-path", d, "-o", "-path", f"{d}/*"])
     prune_expr.append(")")
     return [
         "find", "/", "-xdev", *prune_expr, "-prune", "-o",
-        "-type", "f", "(", "-perm", "-002", "-o", "-perm", "-4000", ")",
+        "-type", "f", "(", "-perm", "-0002", "-o", "-perm", "-4000", ")",
         "-printf", "%m %p\n",
     ]
 
 
-def _scan_filesystem() -> tuple[list[str], list[str]]:
-    """Run a single find traversal and return (world_writable_files, suid_files)."""
+def invalidate_fs_scan_cache() -> None:
+    """Drop the cached filesystem scan so the next call re-runs `find`."""
     global _fs_scan_cache
-    if _fs_scan_cache is not None:
-        return (_fs_scan_cache["ww"], _fs_scan_cache["suid"])
+    with _fs_scan_lock:
+        _fs_scan_cache = None
 
-    cmd = _build_find_cmd()
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, stderr=subprocess.DEVNULL)
 
-    ww_files: list[str] = []
-    suid_files: list[str] = []
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            continue
-        parts = line.strip().split(" ", 1)
-        if len(parts) != 2:
-            continue
-        perm_str, path = parts
-        try:
-            perm = int(perm_str, 8)
-        except ValueError:
-            continue
-        if perm & stat.S_ISUID:
-            suid_files.append(path)
-        if perm & stat.S_IWOTH:
-            ww_files.append(path)
+def _scan_filesystem() -> tuple[list[str], list[str]]:
+    """Run a single find traversal and return (world_writable_files, suid_files).
 
-    _fs_scan_cache = {"ww": ww_files, "suid": suid_files}
-    return ww_files, suid_files
+    Thread-safe: serialised via a module-level lock. Returns ([], []) and logs
+    a warning if the underlying `find` exits non-zero or times out.
+    """
+    global _fs_scan_cache
+
+    with _fs_scan_lock:
+        if _fs_scan_cache is not None:
+            return (list(_fs_scan_cache["ww"]), list(_fs_scan_cache["suid"]))
+
+        cmd = _build_find_cmd()
+        result = safe_subprocess_run(cmd, timeout=30, default="")
+
+        if result.returncode not in (0, 1):
+            # 0 = success, 1 = some paths unreadable but the scan completed.
+            # Any other code is a fatal error (bad args, OOM, etc.).
+            from secfetch.core.logger import log_warning
+            log_warning(
+                f"find exited with code {result.returncode}; "
+                "filesystem scan incomplete"
+            )
+            _fs_scan_cache = {"ww": [], "suid": []}
+            return [], []
+
+        ww_files: list[str] = []
+        suid_files: list[str] = []
+        for line in result.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.strip().split(" ", 1)
+            if len(parts) != 2:
+                continue
+            perm_str, path = parts
+            try:
+                perm = int(perm_str, 8)
+            except ValueError:
+                continue
+            if perm & stat.S_ISUID:
+                suid_files.append(path)
+            if perm & stat.S_IWOTH:
+                ww_files.append(path)
+
+        _fs_scan_cache = {"ww": ww_files, "suid": suid_files}
+        return list(ww_files), list(suid_files)
 
 
 @security_check(name="World Writable", category="filesystem", risk="high")
@@ -100,7 +124,7 @@ def suid_binaries() -> dict[str, str]:
 
     for path in suid_files:
         total += 1
-        if path not in _SAFE_SUID_PATHS and os.path.basename(path) not in _SAFE_SUID_NAMES:
+        if path not in _SAFE_SUID_PATHS and Path(path).name not in _SAFE_SUID_NAMES:
             unexpected.append(path)
 
     unexpected_count = len(unexpected)
@@ -117,15 +141,19 @@ def suid_binaries() -> dict[str, str]:
 @handle_check_errors
 def tmp_noexec() -> dict[str, str]:
     """Check if /tmp is mounted with noexec option."""
-    with open("/proc/mounts", "r") as f:
-        for line in f:
-            parts = line.strip().split()
-            if len(parts) >= 4 and parts[1] == "/tmp":
-                mount_options = parts[3]
-                if "noexec" in mount_options.split(","):
-                    return {"status": "ok", "value": "/tmp mounted with noexec"}
-                else:
-                    return {"status": "bad", "value": "/tmp allows execution"}
+    try:
+        text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {"status": "info", "value": "/proc/mounts not readable"}
+
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 4 and parts[1] == "/tmp":
+            mount_options = parts[3]
+            if "noexec" in mount_options.split(","):
+                return {"status": "ok", "value": "/tmp mounted with noexec"}
+            else:
+                return {"status": "bad", "value": "/tmp allows execution"}
 
     return {"status": "warn", "value": "/tmp not separately mounted"}
 
@@ -136,7 +164,6 @@ def sticky_tmp() -> dict[str, str]:
     """Check if /tmp has the sticky bit set."""
     tmp_path = Path("/tmp")
     try:
-        # Use lstat() to avoid following symlinks (TOCTOU protection)
         mode = tmp_path.lstat().st_mode
     except OSError:
         return {"status": "warn", "value": "/tmp directory does not exist"}

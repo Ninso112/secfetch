@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
 from secfetch.checks.network.services import SUSPICIOUS as SUSPICIOUS_SERVICES
@@ -160,7 +160,7 @@ def _build_fixable_list(
                     "key": key,
                     "cmds": list(AUTO_FIXES[key]),
                     "risky": key in RISKY_FIXES,
-                    "selected": key not in RISKY_FIXES,
+                    "selected": False,
                     "services": [],
                 }
             )
@@ -187,7 +187,7 @@ def _build_fixable_list(
                 "key": "services",
                 "cmds": [["sudo", "systemctl", "disable", "--now", s] for s in suspicious_services],
                 "risky": False,
-                "selected": True,
+                "selected": False,
                 "services": list(suspicious_services),
             }
         )
@@ -210,6 +210,18 @@ def apply_fixes(results: list[CheckResult]) -> None:
             print("\n  ✔  All checks passed – nothing to fix.\n")
         return
 
+    print(
+        f"\n  {YELLOW}⚠  This will run commands as root via sudo.{RESET}\n"
+    )
+    try:
+        gate = input("  Type 'yes apply' to continue, anything else to abort: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\n  Aborted.")
+        return
+    if gate.lower() != "yes apply":
+        print("  Aborted.")
+        return
+
     selected = _select_fixes(fixable, manual_only)
 
     if selected is None:
@@ -222,10 +234,10 @@ def apply_fixes(results: list[CheckResult]) -> None:
     for fix_item in selected:
         if fix_item["key"] == "services":
             for svc in fix_item["services"]:
-                print(f"    sudo systemctl disable --now {svc}")
+                print(f"    sudo systemctl disable --now {shlex.quote(svc)}")
         else:
             for cmd in fix_item["cmds"]:
-                print(f"    {' '.join(cmd)}")
+                print(f"    {shlex.join(cmd)}")
             if fix_item["risky"]:
                 print(f"    {YELLOW}⚠  {RISKY_FIXES[fix_item['key']]}{RESET}")
     print()
@@ -342,8 +354,24 @@ def _check_firewall_available() -> bool:
 
 def _run_command(cmd: list[str]) -> bool:
     """Run a shell command list and print success/failure. Returns True on success."""
+    # Sanitize env: drop LD_*, PYTHONPATH, PYTHONHOME so a compromised
+    # caller environment can't be smuggled into sudo.
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("LD_", "PYTHONPATH", "PYTHONHOME"))
+    }
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=_CMD_TIMEOUT)
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=_CMD_TIMEOUT,
+            shell=False,
+            check=False,
+            env=clean_env,
+            cwd="/",
+        )
         if result.returncode == 0:
             print(f"    {GREEN}✔ Applied{RESET}")
             return True

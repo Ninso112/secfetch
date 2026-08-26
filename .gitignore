@@ -1,5 +1,6 @@
 .claude/
 .openclaude-profile.json
+.commandcode/
 
 # opencode
 .opencode/
